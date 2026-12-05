@@ -1,6 +1,6 @@
 import { sha256, keccak_256, hmac, concatBytes, secp } from './vendor/tacit-deps.min.js';
 import { poseidon2, poseidon3, poseidon4, poseidon5 } from './vendor/tacit-poseidon.min.js';
-import { makeChainWallet, hopOp, poolOp, worthOf, sharesFor, sharesToPay, poolShare, VIRTUAL, voteBodyBytes, needShares } from './tacit-chain-wallet.js';
+import { makeChainWallet, hopOp, poolOp, worthOf, sharesFor, sharesToPay, poolShare, VIRTUAL, voteBodyBytes, proposeBodyBytes, needShares } from './tacit-chain-wallet.js';
 import { makeChainMemoWorkers } from './confidential-chain-memo-workers.js';
 import { chainSeed, rootSeed, keptRoot, keepRoot } from './tacit-chain-lane.js';
 
@@ -195,7 +195,8 @@ export function makeChainClient({ cfg, rpcCall, priv, system, root = undefined, 
   if (!cfg) throw new Error('tacit chain: not deployed');
   const call = async (sig, args = '') => strip(await rpcCall('eth_call', [{ to: cfg.blocks, data: '0x' + sel(sig) + args }, 'latest']));
   const api = async (method, path, body, base = cfg.leader) => {
-    const r = await fetchImpl(base + path, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(method === 'GET' ? 30e3 : 90e3) });
+    // (the header only with a body: on a read it made the browser ask leave first, a round trip for every page of notes)
+    const r = await fetchImpl(base + path, { method, headers: body ? { 'content-type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(method === 'GET' ? 30e3 : 90e3) });
     const j = await r.json().catch(() => ({}));
     return { ok: r.ok, status: r.status, ...j };
   };
@@ -287,10 +288,29 @@ export function makeChainClient({ cfg, rpcCall, priv, system, root = undefined, 
     load();
   }
 
+  // A long first read is kept as it goes, so a page left half way through does not start it again. This record is only where the next read takes up from
+  // and what it had found by then: no balance is told from it (the notes found are not yet checked for being spent, which the finished read does).
+  const partKey = (K) => `${notesKey(K)}:part`;
+  const partRead = (K) => {
+    try {
+      const j = JSON.parse(storage?.getItem(partKey(K)) || 'null');
+      if (j && j.start === K.st.next && Number.isSafeInteger(j.next) && j.next > j.start) return { next: j.next, found: j.found.map((n) => ({ index: n.index, value: BigInt(n.value), s: n.s, leaf: BigInt(n.leaf) })) };
+    } catch { }
+    return null;
+  };
+  const partKeep = (K, next, found) => {
+    try {
+      storage?.setItem(partKey(K), JSON.stringify({ start: K.st.next, next, found: found.map((n) => ({ index: n.index, value: String(n.value), s: hx(n.s), leaf: String(n.leaf) })) }));
+      storage?.setItem(leavesKey(), w.leavesKept());
+    } catch { }
+  };
   async function scan() {
     await ready();
     for (const K of sets()) {
-      const r = await w.scan(K.k, leader, { from: K.st.next, known: K.st.notes.map((n) => ({ ...n, s: hexBytes(n.s) })) });
+      const part = partRead(K), had = K.st.notes.map((n) => ({ ...n, s: hexBytes(n.s) }));
+      const have = new Set(had.map((n) => n.index));
+      const known = part ? [...had, ...part.found.filter((n) => !have.has(n.index)).map((n) => ({ ...n, s: hexBytes(n.s) }))] : had;
+      const r = await w.scan(K.k, leader, { from: part ? part.next : K.st.next, known, onPage: ({ next, mine, pages }) => { if (pages % 4 === 0) partKeep(K, next, mine); } });
       const from = K.st.next, stored = (n) => ({ index: n.index, value: n.value, s: hx(n.s), leaf: n.leaf, nullifier: n.nullifier });
       K.st.next = Math.max(K.st.next, r.next);
       K.st.notes = r.notes.map(stored);
@@ -301,6 +321,7 @@ export function makeChainClient({ cfg, rpcCall, priv, system, root = undefined, 
       if (from === 0) K.st.hist = true;
     }
     save();
+    for (const K of sets()) try { storage?.removeItem?.(partKey(K)); } catch { }
     return balance();
   }
   const myKey = () => hx(secp.getPublicKey(priv, true));
@@ -621,17 +642,42 @@ export function makeChainClient({ cfg, rpcCall, priv, system, root = undefined, 
   async function voteProofs({ proposalId, choice, issued, snapshot, maxTier = null, onProgress } = {}) {
     await ready();
     if (!/^[0-9a-f]{64}$/i.test(String(proposalId || ''))) throw new Error('tacit chain: a proposal id');
-    const stale = () => Date.now() - Number(issued) * 1000 > GOV_BALLOT_MS && Object.assign(new Error('That took longer than a vote can wait. Vote again to start it fresh.'), { code: 'gov-stale' });
+    return weightProofs({ issued, snapshot, maxTier, onProgress, late: 'That took longer than a vote can wait. Vote again to start it fresh.', none: 'no Tacit chain TAC counts at this proposal’s snapshot',
+      bodyFor: (exitShares) => voteBodyBytes({ chain: chainHex, id: proposalId, choice, issued, exitShares }) });
+  }
+  // ── opening a proposal: chain TAC counted toward its floor ──
+  // What to show to count for at least `need` TAC units at the snapshot: one proof at the lowest tier that covers it when the notes reach one, which
+  // shows the least, otherwise the whole ballot plan. govPlan's answer with { maxTier, enough }.
+  async function openPlan({ snapshot, need, sync = true } = {}) {
+    const want = BigInt(need);
+    let first = sync;
+    for (const t of GOV_TIERS.filter((x) => x >= want)) {
+      const p = await govPlan({ snapshot, maxTier: t, sync: first });
+      first = false;
+      if (p.weight >= want) return { ...p, maxTier: t, enough: true };
+    }
+    const p = await govPlan({ snapshot, sync: first });
+    return { ...p, maxTier: null, enough: p.weight >= want };
+  }
+  // The proofs of that plan, bound to one opening (`bindId`: dapp/govern/message.js proposeBindId).
+  async function openProofs({ bindId, issued, snapshot, maxTier = null, onProgress } = {}) {
+    await ready();
+    if (!/^[0-9a-f]{64}$/i.test(String(bindId || ''))) throw new Error('tacit chain: what the proof is bound to');
+    return weightProofs({ issued, snapshot, maxTier, onProgress, late: 'That took longer than opening can wait. Press again to start it fresh.', none: 'no Tacit chain TAC counts at the snapshot',
+      bodyFor: (exitShares) => proposeBodyBytes({ chain: chainHex, id: bindId, issued, exitShares }) });
+  }
+  async function weightProofs({ issued, snapshot, maxTier, onProgress, late, none, bodyFor }) {
+    const stale = () => Date.now() - Number(issued) * 1000 > GOV_BALLOT_MS && Object.assign(new Error(late), { code: 'gov-stale' });
     if (!Number.isSafeInteger(Number(issued)) || Number(issued) <= 0) throw new Error('tacit chain: a ballot time');
     if (stale()) throw stale();
     const g = await govNotes(snapshot, { maxTier, sync: true, rescan: true });
-    if (!g.plan.proofs.length) throw Object.assign(new Error('no Tacit chain TAC counts at this proposal’s snapshot'), { code: 'gov-none' });
+    if (!g.plan.proofs.length) throw Object.assign(new Error(none), { code: 'gov-none' });
     const tree = await w.snapshotTree(leader, snapshot.leaves, snapshot.note_root);
     const out = [];
     for (let i = 0; i < g.plan.proofs.length; i++) {
       const p = g.plan.proofs[i];
       onProgress?.({ proof: i + 1, of: g.plan.proofs.length, phase: 'start' });
-      const body = voteBodyBytes({ chain: chainHex, id: proposalId, choice, issued, exitShares: p.shares });
+      const body = bodyFor(p.shares);
       const made = await w.voteSpend(me.k, { inputs: p.idx.map((j) => g.notes[j]), tree, root: snapshot.note_root, exitShares: p.shares, body, onProgress: (phase) => onProgress?.({ proof: i + 1, of: g.plan.proofs.length, phase }) });
       out.push({ tier: String(p.tier), proof: made.proof, publics: made.publics, exit: made.exit });
       if (stale()) throw stale();
@@ -640,7 +686,7 @@ export function makeChainClient({ cfg, rpcCall, priv, system, root = undefined, 
   }
 
   return {
-    ready, scan, balance, rate, fee: feeAt, govPlan, voteProofs,
+    ready, scan, balance, rate, fee: feeAt, govPlan, voteProofs, openPlan, openProofs,
     paidOutTx: (to, landingTx) => paidOutTxOf({ cfg, rpcCall }, to, landingTx),
     shieldCap: async () => (await feeNow()).shieldCap,
     leaderNow: async () => { const f = await pick(); return { base: f.base, routed: f.base !== cfg.leader }; },
