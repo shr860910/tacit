@@ -114,7 +114,13 @@ cannot be read stops the lock rather than guess). Notes it cannot follow (a pool
 that came over from Ethereum) go only to a provider that takes any TAC, and the page passes over a better quote from a provider that
 screens for one that does. When no provider online takes what must be spent, the page says so and locks nothing. A history longer
 than the proof folds (255 transfers) is not looked at this way: the trace's verdict on it is a limit and not a refusal, and whether a
-provider takes it is the provider's rule. The Bridge tab offers the fast bridge for a note the regular bridge cannot follow when a
+provider takes it is the provider's rule. A note the page can still burn is a different case. The fast bridge adds two
+transfers before the provider holds the note, the holder's lock and the provider's claim, and the page burns a note of at most
+255 hops. A note of 254 or 255 hops would still burn on its own and would not burn after that lock, and two shallower notes can
+cross the same line when one lock spends both, because the proof counts the transfers in the whole history. The page leaves
+those notes out of the lock before it is built (`dapp/fast/hop-budget.js`, from `begin` in `dapp/fast/wire.js`) and does not
+spend a note the proof follows in the same lock as one it does not. A note already past 255 hops, and a pool exit, are unchanged.
+The Bridge tab offers the fast bridge for a note the regular bridge cannot follow when a
 provider online takes any TAC.
 
 ## On the front page
@@ -155,7 +161,7 @@ lock), and a bridge that ends is said once. `?fast=0` turns the preference off i
   arriving together cannot both be given what is left for one. A reservation is extended once, by a transaction that pays the take, and one
   transaction stands for one quote.
 - A lock is made from a pool note of exactly the amount. When there is none, one is cut from a larger note, once, and
-  the tries that follow are spaced by growing waits, since each reads the wallet's notes.
+  the tries that follow are spaced by waits that grow to a minute, since each reads the wallet's notes.
 - No claim is built with less than `minClaimSecs` left before the deadline: a claim that is sent and misses the
   deadline still publishes `t`.
 - Time on Ethereum is the latest block's timestamp. The Ethereum locker refunds only after the deadline plus a margin,
